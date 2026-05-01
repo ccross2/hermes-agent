@@ -4,6 +4,7 @@ import json
 import logging
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch, MagicMock, AsyncMock
 
 import pytest
@@ -1539,7 +1540,6 @@ class TestCodexAdapterReasoningTranslation:
     def _build_adapter():
         """Build a _CodexCompletionsAdapter with a mocked responses.stream()."""
         from agent.auxiliary_client import _CodexCompletionsAdapter
-        from types import SimpleNamespace
 
         # Mock the stream context manager: yields no events, get_final_response
         # returns a minimal empty-output response.
