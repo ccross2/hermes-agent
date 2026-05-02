@@ -3,9 +3,9 @@
 Verifies that the gateway detects pathologically large transcripts and
 triggers auto-compression before running the agent.  (#628)
 
-The hygiene system uses the SAME compression config as the agent:
-  compression.threshold × model context length
-so CLI and messaging platforms behave identically.
+The gateway uses an 85% safety-net floor, and tracks
+compression.threshold when users raise it above that floor, so intentionally
+large-context configurations stay aligned across CLI and messaging platforms.
 """
 
 import importlib
@@ -84,8 +84,9 @@ class HygieneCaptureAdapter(BasePlatformAdapter):
 class TestSessionHygieneThresholds:
     """Test that the threshold logic correctly identifies large sessions.
 
-    Thresholds are derived from model context length × compression threshold,
-    matching what the agent's ContextCompressor uses.
+    Thresholds use an 85% floor for default configs, but honor higher
+    compression.threshold settings so gateway hygiene does not compress before
+    an intentionally less aggressive agent compressor.
     """
 
     def test_small_session_below_thresholds(self):
@@ -633,6 +634,118 @@ async def test_session_hygiene_informs_user_when_aux_model_fails_but_recovers(mo
     assert note["metadata"] == {"thread_id": "17585"}
 
     FakeCompressAgentWithAuxRecovery.last_instance.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_session_hygiene_respects_configured_compression_threshold(
+    monkeypatch, tmp_path
+):
+    """Gateway hygiene should not fire below compression.threshold.
+
+    Regression: the gateway's hygiene path had drifted to a hardcoded 85%
+    token threshold while the agent compressor used compression.threshold from
+    config. With compression.threshold=0.90 and actual tokens at 87.5%, the
+    gateway must leave the session alone and let the agent compressor decide
+    later.
+    """
+    fake_dotenv = types.ModuleType("dotenv")
+    fake_dotenv.load_dotenv = lambda *args, **kwargs: None
+    monkeypatch.setitem(sys.modules, "dotenv", fake_dotenv)
+
+    class FakeCompressAgent:
+        last_instance = None
+
+        def __init__(self, **kwargs):
+            type(self).last_instance = self
+            self.session_id = kwargs.get("session_id", "fake-session")
+            self._print_fn = None
+            self.shutdown_memory_provider = MagicMock()
+            self.close = MagicMock()
+
+        def _compress_context(self, messages, *_args, **_kwargs):
+            return ([{"role": "assistant", "content": "compressed"}], None)
+
+    fake_run_agent = types.ModuleType("run_agent")
+    fake_run_agent.AIAgent = FakeCompressAgent
+    monkeypatch.setitem(sys.modules, "run_agent", fake_run_agent)
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        "model:\n"
+        "  default: gpt-5.5\n"
+        "compression:\n"
+        "  enabled: true\n"
+        "  threshold: 0.90\n"
+    )
+
+    gateway_run = importlib.import_module("gateway.run")
+    GatewayRunner = gateway_run.GatewayRunner
+
+    adapter = HygieneCaptureAdapter()
+    runner = object.__new__(GatewayRunner)
+    runner.config = GatewayConfig(
+        platforms={Platform.TELEGRAM: PlatformConfig(enabled=True, token="fake-token")}
+    )
+    runner.adapters = {Platform.TELEGRAM: adapter}
+    runner._voice_mode = {}
+    runner.hooks = SimpleNamespace(emit=AsyncMock(), loaded_hooks=False)
+    runner.session_store = MagicMock()
+    runner.session_store.get_or_create_session.return_value = SessionEntry(
+        session_key="agent:main:telegram:private:12345",
+        session_id="sess-1",
+        created_at=datetime.now(),
+        updated_at=datetime.now(),
+        platform=Platform.TELEGRAM,
+        chat_type="private",
+        last_prompt_tokens=175_000,
+    )
+    runner.session_store.load_transcript.return_value = _make_history(6, content_size=40)
+    runner.session_store.has_any_sessions.return_value = True
+    runner.session_store.rewrite_transcript = MagicMock()
+    runner.session_store.append_to_transcript = MagicMock()
+    runner._running_agents = {}
+    runner._pending_messages = {}
+    runner._pending_approvals = {}
+    runner._session_db = None
+    runner._is_user_authorized = lambda _source: True
+    runner._set_session_env = lambda _context: None
+    runner._run_agent = AsyncMock(
+        return_value={
+            "final_response": "ok",
+            "messages": [],
+            "tools": [],
+            "history_offset": 0,
+            "last_prompt_tokens": 0,
+        }
+    )
+
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(
+        gateway_run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "***"}
+    )
+    monkeypatch.setattr(
+        "agent.model_metadata.get_model_context_length",
+        lambda *_args, **_kwargs: 200_000,
+    )
+
+    event = MessageEvent(
+        text="hello",
+        source=SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="12345",
+            chat_type="private",
+            user_id="12345",
+        ),
+        message_id="1",
+    )
+
+    result = await runner._handle_message(event)
+
+    assert result == "ok"
+    assert FakeCompressAgent.last_instance is None, (
+        "Gateway hygiene should not compress at 175k/200k tokens when "
+        "compression.threshold is 0.90 (180k)"
+    )
 
 
 @pytest.mark.asyncio
