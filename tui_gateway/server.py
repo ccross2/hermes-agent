@@ -1251,9 +1251,15 @@ def _get_usage(agent) -> dict:
     }
     comp = getattr(agent, "context_compressor", None)
     if comp:
-        ctx_used = getattr(comp, "last_prompt_tokens", 0) or usage["total"] or 0
+        # Context pressure must be the current/last prompt window, not the
+        # cumulative session token counter.  Some TUI sessions have no measured
+        # prompt yet (for example immediately after start/resume, or while a
+        # provider omits usage); falling back to usage["total"] makes the status
+        # bar claim impossible states like "1.2M/272K 100%" even though 1.2M is
+        # lifetime billing/telemetry, not current context.
+        ctx_used = getattr(comp, "last_prompt_tokens", 0) or 0
         ctx_max = getattr(comp, "context_length", 0) or 0
-        if ctx_max:
+        if ctx_max and ctx_used > 0:
             usage["context_used"] = ctx_used
             usage["context_max"] = ctx_max
             usage["context_percent"] = max(0, min(100, round(ctx_used / ctx_max * 100)))

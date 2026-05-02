@@ -81,6 +81,28 @@ def test_dispatch_rejects_non_object_params():
     }
 
 
+def test_get_usage_does_not_report_cumulative_tokens_as_context_pressure():
+    agent = types.SimpleNamespace(
+        model="gpt-5.5",
+        session_input_tokens=1_200_000,
+        session_output_tokens=20_000,
+        session_total_tokens=1_220_000,
+        session_api_calls=12,
+        context_compressor=types.SimpleNamespace(
+            context_length=272_000,
+            last_prompt_tokens=0,
+            compression_count=0,
+        ),
+    )
+
+    usage = server._get_usage(agent)
+
+    assert usage["total"] == 1_220_000
+    assert "context_used" not in usage
+    assert "context_max" not in usage
+    assert "context_percent" not in usage
+
+
 def test_load_enabled_toolsets_prefers_tui_env(monkeypatch):
     monkeypatch.setenv("HERMES_TUI_TOOLSETS", "web, terminal, ,memory")
 
